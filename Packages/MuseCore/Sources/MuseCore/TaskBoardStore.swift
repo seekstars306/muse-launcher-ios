@@ -57,6 +57,13 @@ public final class TaskBoardStore {
         public let needsReviewCount: Int
         public let completedCount: Int
 
+        public init(tasks: [TaskBrief], runningCount: Int, needsReviewCount: Int, completedCount: Int) {
+            self.tasks = tasks
+            self.runningCount = runningCount
+            self.needsReviewCount = needsReviewCount
+            self.completedCount = completedCount
+        }
+
         public var activeCount: Int { runningCount + needsReviewCount }
         public var totalCount: Int { tasks.count }
     }
