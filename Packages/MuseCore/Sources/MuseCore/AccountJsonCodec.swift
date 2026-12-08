@@ -21,7 +21,7 @@ public enum AccountJsonCodec {
             return dict
         }
         guard JSONSerialization.isValidJSONObject(array),
-              let data = try? JSONSerialization.data(withJSONObject: array, options: [.sortedKeys]),
+              let data = try? JSONSerialization.data(withJSONObject: array, options: [.sortedKeys, .withoutEscapingSlashes]),
               let str = String(data: data, encoding: .utf8) else {
             return nil
         }

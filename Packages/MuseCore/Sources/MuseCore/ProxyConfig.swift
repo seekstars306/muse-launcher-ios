@@ -37,13 +37,11 @@ public struct ParsedProxy: Equatable, Sendable {
 
 public enum ProxyParser {
 
-    /// Normalizes a proxy string by prepending `http://` if no scheme is present.
+    /// Normalizes a proxy string by prepending `http://` if no scheme (`://`) is present.
     public static func normalize(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return "" }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://")
-            || lower.hasPrefix("socks5://") || lower.hasPrefix("socks5h://") {
+        if trimmed.contains("://") {
             return trimmed
         }
         return "http://" + trimmed
