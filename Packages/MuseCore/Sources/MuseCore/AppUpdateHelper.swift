@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Network)
+import Network
+#endif
 
 public struct AppReleaseInfo: Equatable, Sendable {
     public let tagName: String
