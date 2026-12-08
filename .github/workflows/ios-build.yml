@@ -1,0 +1,89 @@
+name: iOS Build & Unsigned IPA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  test-core:
+    name: MuseCore Unit Tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift Package tests
+        working-directory: Packages/MuseCore
+        run: swift test --enable-code-coverage
+
+  build-ipa:
+    name: Build iOS App & Unsigned IPA
+    runs-on: macos-15
+    needs: test-core
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build for iOS Simulator (Compile Check)
+        run: |
+          xcodebuild build \
+            -project MuseLauncher.xcodeproj \
+            -scheme MuseLauncher \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Unsigned Release .app for iOS Device
+        run: |
+          xcodebuild build \
+            -project MuseLauncher.xcodeproj \
+            -scheme MuseLauncher \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package Unsigned .ipa
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/MuseLauncher.app"
+          test -d "$APP_PATH"
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          IPA_NAME="MuseLauncher-iOS-${VERSION}.ipa"
+          (cd build && zip -qry "../${IPA_NAME}" Payload)
+          shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256"
+          echo "IPA_NAME=${IPA_NAME}" >> "$GITHUB_ENV"
+          ls -lh "${IPA_NAME}" "${IPA_NAME}.sha256"
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MuseLauncher-iOS-IPA
+          path: |
+            ${{ env.IPA_NAME }}
+            ${{ env.IPA_NAME }}.sha256
+
+      - name: Create GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.IPA_NAME }}
+            ${{ env.IPA_NAME }}.sha256
+          generate_release_notes: true

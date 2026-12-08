@@ -1,0 +1,18 @@
+# Xcode & Swift
+*.xcodeproj/
+*.xcworkspace/
+build/
+DerivedData/
+.build/
+.swiftpm/
+*.ipa
+*.ipa.sha256
+*.dSYM.zip
+*.dSYM
+xcuserdata/
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+.DS_Store
