@@ -221,17 +221,30 @@ final class MuseCoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let manifestJson = """
-        {"id":"demo-game","name":"演示插件","version":"1.0.0","bridgeVersion":1,"entry":"index.html","permissions":["storage","muse.fuel"]}
+        {"id":"demo-game","name":"演示插件","version":"1.0.0","bridgeVersion":1,"platform":"mobile","entry":"index.html","thumbnail":"thumbnail.png","author":"seekstars306","permissions":["storage","muse.fuel"]}
         """
         let zipData = MiniZip.createStoredZip(entries: [
             MiniZip.Entry(path: "manifest.json", data: Data(manifestJson.utf8)),
-            MiniZip.Entry(path: "index.html", data: Data("<html><body>ok</body></html>".utf8))
+            MiniZip.Entry(path: "index.html", data: Data("<html><body>ok</body></html>".utf8)),
+            MiniZip.Entry(path: "thumbnail.png", data: Data([0x89, 0x50, 0x4E, 0x47]))
         ])
 
         let mgr = PluginManager(baseDir: dir)
         let installed = try mgr.installFromZipData(zipData)
         XCTAssertEqual(installed.manifest.id, "demo-game")
+        XCTAssertEqual(installed.manifest.platform, "mobile")
+        XCTAssertEqual(installed.manifest.thumbnail, "thumbnail.png")
+        XCTAssertNotNil(mgr.installedThumbnailURL(for: installed))
         XCTAssertEqual(mgr.listInstalled().count, 1)
+
+        let catJson = """
+        {"plugins":[{"id":"night-watch","name":"深夜门禁","version":"1.0.1","bridgeVersion":1,"platform":"multi","author":"seekstars306","downloadUrl":"https://example.com/nw.zip","thumbnailUrl":"https://example.com/nw.png","sizeBytes":296425}]}
+        """
+        let parsedCatalog = PluginManager.parseCatalogJson(catJson)
+        XCTAssertEqual(parsedCatalog.count, 1)
+        XCTAssertEqual(parsedCatalog[0].platform, "multi")
+        XCTAssertEqual(parsedCatalog[0].thumbnailUrl, "https://example.com/nw.png")
+        XCTAssertEqual(parsedCatalog[0].author, "seekstars306")
 
         let storage = mgr.openStorage(for: "demo-game")
         XCTAssertTrue(storage.set("score", value: "42"))

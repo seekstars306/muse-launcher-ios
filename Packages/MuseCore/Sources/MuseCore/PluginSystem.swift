@@ -11,11 +11,73 @@ public struct PluginManifest: Codable, Equatable, Sendable {
     public let nameEn: String
     public let version: String
     public let bridgeVersion: Int
+    public let platform: String
     public let entry: String
+    public let thumbnail: String
     public let description: String
     public let descriptionEn: String
     public let author: String
     public let permissions: [String]
+
+    public init(
+        id: String,
+        name: String,
+        nameEn: String,
+        version: String,
+        bridgeVersion: Int = 1,
+        platform: String = "multi",
+        entry: String = "index.html",
+        thumbnail: String = "",
+        description: String = "",
+        descriptionEn: String = "",
+        author: String = "",
+        permissions: [String] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.nameEn = nameEn
+        self.version = version
+        self.bridgeVersion = bridgeVersion
+        self.platform = Self.normalizePlatform(platform)
+        self.entry = entry
+        self.thumbnail = thumbnail
+        self.description = description
+        self.descriptionEn = descriptionEn
+        self.author = author
+        self.permissions = permissions
+    }
+
+    public static func normalizePlatform(_ raw: String?) -> String {
+        let p = (raw ?? "multi").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if p == "mobile" || p == "desktop" || p == "multi" {
+            return p
+        }
+        return "multi"
+    }
+
+    public static func isSafeThumbnailPath(_ path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard MiniZip.isSafeRelativePath(trimmed) else { return false }
+        let lower = trimmed.lowercased()
+        return lower.hasSuffix(".png") || lower.hasSuffix(".jpg")
+            || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp")
+    }
+
+    public static func formatPlatformLabel(_ platform: String, zh: Bool) -> String {
+        switch normalizePlatform(platform) {
+        case "mobile": return zh ? "仅手机" : "Mobile Only"
+        case "desktop": return zh ? "仅 PC" : "PC Only"
+        default: return zh ? "PC / 手机" : "PC · Mobile"
+        }
+    }
+
+    public var isMobileCompatible: Bool {
+        platform != "desktop"
+    }
+
+    public func displayPlatformLabel(zh: Bool) -> String {
+        Self.formatPlatformLabel(platform, zh: zh)
+    }
 
     public static func isValidId(_ id: String) -> Bool {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -51,6 +113,9 @@ public struct PluginManifest: Codable, Equatable, Sendable {
         guard MiniZip.isSafeRelativePath(entry) && entry.lowercased().hasSuffix(".html") else {
             throw NSError(domain: "PluginManifest", code: 6, userInfo: [NSLocalizedDescriptionKey: "Invalid entry: \(entry)"])
         }
+        let platform = normalizePlatform(obj["platform"] as? String)
+        let rawThumb = ((obj["thumbnail"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let thumbnail = isSafeThumbnailPath(rawThumb) ? rawThumb : ""
         let desc = ((obj["description"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let descEnRaw = ((obj["descriptionEn"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let author = ((obj["author"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -69,7 +134,9 @@ public struct PluginManifest: Codable, Equatable, Sendable {
             nameEn: nameEnRaw.isEmpty ? name : nameEnRaw,
             version: version,
             bridgeVersion: bridgeVersion,
+            platform: platform,
             entry: entry,
+            thumbnail: thumbnail,
             description: desc,
             descriptionEn: descEnRaw.isEmpty ? desc : descEnRaw,
             author: author,
@@ -159,14 +226,30 @@ public final class PluginManager {
         public let nameEn: String
         public let version: String
         public let bridgeVersion: Int
+        public let platform: String
+        public let author: String
         public let description: String
         public let descriptionEn: String
         public let downloadUrl: String
+        public let thumbnailUrl: String
         public let sha256: String
         public let sizeBytes: Int64
 
         public func displayName(zh: Bool) -> String { zh ? name : (nameEn.isEmpty ? name : nameEn) }
         public func displayDescription(zh: Bool) -> String { zh ? description : (descriptionEn.isEmpty ? description : descriptionEn) }
+        public func displayPlatformLabel(zh: Bool) -> String { PluginManifest.formatPlatformLabel(platform, zh: zh) }
+        public var isMobileCompatible: Bool { platform != "desktop" }
+
+        public var formattedSize: String {
+            guard sizeBytes > 0 else { return "" }
+            if sizeBytes >= 1024 * 1024 {
+                return String(format: "%.1f MB", Double(sizeBytes) / 1048576.0)
+            }
+            if sizeBytes >= 1024 {
+                return String(format: "%.0f KB", Double(sizeBytes) / 1024.0)
+            }
+            return "\(sizeBytes) B"
+        }
     }
 
     public struct InstalledPlugin: Identifiable, Equatable, Sendable {
@@ -186,6 +269,14 @@ public final class PluginManager {
 
     public func sandboxEntryURL(for manifest: PluginManifest) -> URL {
         URL(string: "\(Self.sandboxScheme)://\(manifest.id)/\(manifest.entry)")!
+    }
+
+    public func installedThumbnailURL(for plugin: InstalledPlugin) -> URL? {
+        let rel = plugin.manifest.thumbnail
+        guard !rel.isEmpty, PluginManifest.isSafeThumbnailPath(rel) else { return nil }
+        let fileURL = plugin.installDir.appendingPathComponent(rel)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        return fileURL
     }
 
     public func openStorage(for pluginId: String) -> PluginStorage {
@@ -269,8 +360,12 @@ public final class PluginManager {
             guard PluginManifest.isValidId(id), !name.isEmpty, !version.isEmpty, url.hasPrefix("https://"),
                   bridge >= 1 && bridge <= PluginManifest.supportedBridgeVersion else { continue }
             let nameEn = ((o["nameEn"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let platform = PluginManifest.normalizePlatform(o["platform"] as? String)
+            let author = ((o["author"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let desc = ((o["description"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let descEn = ((o["descriptionEn"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawThumbUrl = ((o["thumbnailUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let thumbUrl = rawThumbUrl.hasPrefix("https://") ? rawThumbUrl : ""
             let sha = ((o["sha256"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let size = (o["sizeBytes"] as? NSNumber)?.int64Value ?? 0
             out.append(CatalogEntry(
@@ -279,9 +374,12 @@ public final class PluginManager {
                 nameEn: nameEn.isEmpty ? name : nameEn,
                 version: version,
                 bridgeVersion: bridge,
+                platform: platform,
+                author: author,
                 description: desc,
                 descriptionEn: descEn.isEmpty ? desc : descEn,
                 downloadUrl: url,
+                thumbnailUrl: thumbUrl,
                 sha256: sha,
                 sizeBytes: max(0, size)
             ))
