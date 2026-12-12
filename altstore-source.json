@@ -14,11 +14,11 @@
       "tintColor": "#2F7CF6",
       "versions": [
         {
-          "version": "1.3.0",
-          "date": "2026-12-08",
-          "localizedDescription": "Full iOS 17+ release (Phases 1-4): multi-account isolation, per-account proxy, Windows-compatible .musecred migration, Auto-Approve (L0-L2), Task Board, Merged Workgroups, Bridge v1 Plugin Sandbox (STT/TTS), Shared Space (.musespace.zip), WorkflowEngine, and WidgetKit.",
-          "downloadURL": "https://github.com/seekstars306/muse-launcher-ios/releases/download/v1.3.0/MuseLauncher-iOS-v1.3.0.ipa",
-          "size": 0,
+          "version": "1.3.1",
+          "date": "2026-12-13",
+          "localizedDescription": "Redesigned App Store-style Plugin Market with 16:9 cover thumbnails, clear PC/Mobile compatibility badges, platform filter pills, and offline local thumbnail previews.",
+          "downloadURL": "https://github.com/seekstars306/muse-launcher-ios/releases/download/v1.3.1/MuseLauncher-iOS-v1.3.1.ipa",
+          "size": 891000,
           "minOSVersion": "17.0"
         }
       ],

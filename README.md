@@ -33,11 +33,24 @@
 | 📂 本地共享空间 & 工作流引擎 | 零服务器跨账号共享空间（`.musespace.zip` 导出）与确定性 DAG 工作流调度引擎（`workflow.json` v1） |
 | 📱 手机端交互与桌面小组件 | 左侧窄头像栏 + 抽屉拖动排序/搜索、日夜联动、中英热切、外链浮窗「返回 Muse」、OAuth 弹窗、媒体下载、语音直通、Apple Shortcuts 与 WidgetKit 桌面小组件 |
 
-### 📦 安装方式（自签 / 免签 IPA）
+### 📦 安装方式（面向开源 / 极客用户，系统要求 iOS 17.0+）
 
-1. 前往 GitHub Releases 下载最新 `MuseLauncher-iOS-v*.ipa`（或直接添加本仓库 `altstore-source.json` 到 **SideStore / AltStore**）；
-2. 使用 **TrollStore（巨魔永久免签）**、**SideStore / AltStore** 或自签工具（Feather / ESign 等）安装；
-3. 系统要求：**iOS 17.0 / iPadOS 17.0 及以上**。
+> 所有正式版未签名 `.ipa` 与 `.sha256` 校验文件均由 GitHub Actions（`macos-15`）直接从本仓库源码公开构建并发布到 **[GitHub Releases](https://github.com/seekstars306/muse-launcher-ios/releases/latest)**，全程可复现、可校验。
+
+#### 方式 1：SideStore / AltStore 订阅源一键安装与自动更新（推荐）
+在手机上的 **SideStore** 或 **AltStore** 中添加本仓库官方源，后续新版本可像 App Store 一样一键升级：
+```text
+https://raw.githubusercontent.com/seekstars306/muse-launcher-ios/main/altstore-source.json
+```
+- 快捷添加（iPhone Safari 打开）：[添加到 SideStore](sidestore://source?url=https://raw.githubusercontent.com/seekstars306/muse-launcher-ios/main/altstore-source.json) · [添加到 AltStore](altstore://source?url=https://raw.githubusercontent.com/seekstars306/muse-launcher-ios/main/altstore-source.json)
+
+#### 方式 2：电脑直连签名安装（Sideloadly / PlumeImpactor / 爱思助手）
+1. 前往 **[GitHub Releases](https://github.com/seekstars306/muse-launcher-ios/releases/latest)** 下载最新 `MuseLauncher-iOS-v*.ipa`；
+2. 用数据线连接 iPhone，在 Windows / macOS / Linux 上使用 **Sideloadly**、**PlumeImpactor** 或 **爱思助手（IPA 签名）** 拖入 `.ipa` 并用自己的 Apple ID 签名安装；
+3. 首次打开前在手机 **设置 → 通用 → VPN 与设备管理** 中信任开发者证书（免费 Apple ID 每 7 天续签一次，保留全部账号数据）。
+
+#### 方式 3：巨魔商店 TrollStore / 自签工具（免 7 天续签）
+- 直接在 iPhone 浏览器下载 **[GitHub Releases](https://github.com/seekstars306/muse-launcher-ios/releases/latest)** 中的 `.ipa`，分享到 **TrollStore**、**Feather**、**ESign** 或 **轻松签** 即可安装。
 
 ### 🛠️ 构建与 CI
 
