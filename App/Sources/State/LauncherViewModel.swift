@@ -74,7 +74,7 @@ final class LauncherViewModel: ObservableObject {
         let kv = UserDefaultsKeyValueStore()
         let secrets = KeychainSecretStore()
         self.store = AccountsStore(kv: kv, secrets: secrets)
-        self.webPool = WebViewPoolManager()
+        self.webPool = WebViewPoolManager(secretStore: secrets)
         self.avatarStore = AvatarStore()
         self.taskBoard = TaskBoardStore()
 
@@ -350,6 +350,11 @@ final class LauncherViewModel: ObservableObject {
         webPool.reload(accountId: activeAccountId)
     }
 
+    func reconnectActiveAccount() {
+        guard let active = activeAccount else { return }
+        activeWebView = webPool.reconnect(account: active)
+    }
+
     // MARK: - Backup & Restore
 
     func exportBackupJson(includeCredentials: Bool) -> String? {
@@ -423,9 +428,10 @@ final class LauncherViewModel: ObservableObject {
             webPool.cancelBackgroundEviction()
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
         case .background:
+            webPool.persistAllCookies()
             webPool.scheduleBackgroundEviction(keeping: activeAccountId)
         case .inactive:
-            break
+            webPool.persistAllCookies()
         @unknown default:
             break
         }

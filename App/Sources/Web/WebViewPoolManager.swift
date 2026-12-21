@@ -44,6 +44,9 @@ final class WebViewPoolManager: NSObject {
         var progressObservation: NSKeyValueObservation?
         var urlObservation: NSKeyValueObservation?
         var lastCookieProbeAt: Date = .distantPast
+        var lastCookieSnapshotAt: Date = .distantPast
+        var consecutiveTerminationReloads: Int = 0
+        var lastTerminationAt: Date = .distantPast
         var lastKnownURL: URL = MuseUrlHelper.startURL
 
         init(accountId: Int64, proxySignature: String, dataStore: WKWebsiteDataStore, webView: WKWebView) {
@@ -57,6 +60,7 @@ final class WebViewPoolManager: NSObject {
     weak var delegate: WebViewPoolDelegate?
 
     private let registry: LruAccountRegistry<AccountSession>
+    private let secretStore: SecretStoring?
     private var accountIdByWebView = NSMapTable<WKWebView, NSNumber>.weakToStrongObjects()
     private var activeDownloads: [ObjectIdentifier: (download: WKDownload, state: ActiveDownloadState, destURL: URL)] = [:]
     private var backgroundEvictTask: Task<Void, Never>?
@@ -64,10 +68,22 @@ final class WebViewPoolManager: NSObject {
     private var autoApproveLevel: AutoApproveLevel = .off
     private var taskBoardEnabled: Bool = false
 
-    override init() {
+    init(secretStore: SecretStoring? = nil) {
         let capacity = ResourcePolicy.recommendedWebViewCapacity(totalMemBytes: ProcessInfo.processInfo.physicalMemory)
         self.registry = LruAccountRegistry<AccountSession>(maxAlive: capacity)
+        self.secretStore = secretStore
         super.init()
+    }
+
+    private static func cookieSnapshotKey(for accountId: Int64) -> String {
+        "session_cookies_v1_\(accountId)"
+    }
+
+    private static func isPersistableAuthDomain(_ domain: String) -> Bool {
+        let lower = domain.lowercased()
+        return lower.contains("muse.ai")
+            || lower.contains("meta.ai")
+            || lower.contains("metaaiusercontent.com")
     }
 
     func setDarkMode(_ dark: Bool) {
@@ -174,6 +190,23 @@ final class WebViewPoolManager: NSObject {
         registry.peek(accountId)?.webView.reload()
     }
 
+    /// Rebuilds the account's `WKWebView` cleanly while preserving isolated cookies/storage,
+    /// recovering from stalled WebSockets or broken navigation loops without signing out.
+    func reconnect(account: Account) -> WKWebView {
+        let resumeURL = registry.peek(account.id)?.webView.url
+            ?? registry.peek(account.id)?.lastKnownURL
+            ?? MuseUrlHelper.startURL
+        destroySession(accountId: account.id)
+        return createAndRegisterSession(for: account, initialURL: resumeURL).webView
+    }
+
+    /// Persists all active accounts' `muse.ai` cookies (including session cookies dropped by WebKit on swipe-kill).
+    func persistAllCookies() {
+        for (acctId, _) in registry.snapshot() {
+            persistCookiesIfNeeded(for: acctId, force: true)
+        }
+    }
+
     func destroySession(accountId: Int64) {
         guard let session = registry.remove(accountId) else { return }
         cleanupSession(session)
@@ -182,6 +215,7 @@ final class WebViewPoolManager: NSObject {
     /// Permanently removes the WebView AND wipes its isolated `WKWebsiteDataStore` on disk.
     func wipeAccountData(accountId: Int64) {
         destroySession(accountId: accountId)
+        secretStore?.deleteSecret(forKey: Self.cookieSnapshotKey(for: accountId))
         let storeId = Account.dataStoreIdentifier(for: accountId)
         Task {
             try? await WKWebsiteDataStore.remove(forIdentifier: storeId)
@@ -302,9 +336,108 @@ final class WebViewPoolManager: NSObject {
             cleanupSession(oldSession)
         }
 
-        syncThemeCookie(in: dataStore, dark: isDarkMode)
-        webView.load(URLRequest(url: initialURL))
+        // Fix iOS #1 ("首次登录正常，划掉后台再重新上一直在对话界面无限重试"):
+        // 1. Await `httpCookieStore.allCookies()` before initial load so iOS 17+ persistent
+        //    `WKWebsiteDataStore(forIdentifier:)` finishes hydrating its SQLite cookie jar;
+        // 2. Restore any missing `muse.ai`/`meta.ai` cookies (especially session cookies dropped on swipe-kill)
+        //    from Keychain snapshot;
+        // 3. Apply the theme cookie BEFORE `webView.load(...)` and bypass stale local HTTP cache on cold start.
+        let targetDark = isDarkMode
+        let accountId = account.id
+        Task { @MainActor [weak self, weak session] in
+            guard let self, let session else { return }
+            await self.hydrateCookiesAndSyncTheme(in: session.dataStore, accountId: accountId, dark: targetDark)
+            guard self.registry.peek(accountId) === session else { return }
+            var req = URLRequest(url: initialURL)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            session.webView.load(req)
+        }
         return session
+    }
+
+    private func hydrateCookiesAndSyncTheme(in dataStore: WKWebsiteDataStore, accountId: Int64, dark: Bool) async {
+        let cookieStore = dataStore.httpCookieStore
+        let existing = await cookieStore.allCookies()
+
+        // Restore saved cookies if the persistent container lost session cookies or wasn't flushed before swipe-kill
+        if let raw = secretStore?.readSecret(forKey: Self.cookieSnapshotKey(for: accountId)),
+           let data = raw.data(using: .utf8),
+           let saved = try? JSONDecoder().decode([CredentialCookie].self, from: data),
+           !saved.isEmpty {
+            let existingKeys = Set(existing.map { "\($0.domain.lowercased())|\($0.path)|\($0.name)" })
+            let now = Date().timeIntervalSince1970
+            for c in saved {
+                if !c.IsSession, let exp = c.ExpiresUnixSeconds, exp <= now {
+                    continue
+                }
+                let key = "\(c.Domain.lowercased())|\(c.Path.isEmpty ? "/" : c.Path)|\(c.Name)"
+                if existingKeys.contains(key) { continue }
+                var props: [HTTPCookiePropertyKey: Any] = [
+                    .name: c.Name,
+                    .value: c.Value,
+                    .domain: c.Domain,
+                    .path: c.Path.isEmpty ? "/" : c.Path,
+                    .secure: c.IsSecure
+                ]
+                if !c.IsSession, let exp = c.ExpiresUnixSeconds {
+                    props[.expires] = Date(timeIntervalSince1970: exp)
+                }
+                if let httpCookie = HTTPCookie(properties: props) {
+                    await cookieStore.setCookie(httpCookie)
+                }
+            }
+        }
+
+        let currentTheme = existing.first {
+            $0.name == ThemeCookieHelper.themeCookieName && $0.domain.lowercased().contains("muse.ai")
+        }
+        let encodedVal = ThemeCookieHelper.buildThemeCookieValue(existingRawValue: currentTheme?.value, dark: dark)
+        let props: [HTTPCookiePropertyKey: Any] = [
+            .name: ThemeCookieHelper.themeCookieName,
+            .value: encodedVal,
+            .domain: ".muse.ai",
+            .path: "/",
+            .secure: true,
+            .maximumAge: 31536000
+        ]
+        if let cookie = HTTPCookie(properties: props) {
+            await cookieStore.setCookie(cookie)
+        }
+    }
+
+    private func persistCookiesIfNeeded(for accountId: Int64, force: Bool) {
+        guard let secretStore, let session = registry.peek(accountId) else { return }
+        let now = Date()
+        if !force && now.timeIntervalSince(session.lastCookieSnapshotAt) < 5.0 {
+            return
+        }
+        session.lastCookieSnapshotAt = now
+        let key = Self.cookieSnapshotKey(for: accountId)
+        let dataStore = session.dataStore
+        Task { @MainActor in
+            let cookies = await dataStore.httpCookieStore.allCookies()
+            let filtered = cookies
+                .filter { Self.isPersistableAuthDomain($0.domain) && !$0.value.isEmpty }
+                .map { c in
+                    CredentialCookie(
+                        name: c.name,
+                        value: c.value,
+                        domain: c.domain,
+                        path: c.path,
+                        isSecure: c.isSecure,
+                        isHttpOnly: c.isHTTPOnly,
+                        isSession: c.isSessionOnly,
+                        sameSite: "Lax",
+                        expiresUnixSeconds: c.expiresDate?.timeIntervalSince1970
+                    )
+                }
+            guard !filtered.isEmpty,
+                  let data = try? JSONEncoder().encode(filtered),
+                  let json = String(data: data, encoding: .utf8) else {
+                return
+            }
+            secretStore.writeSecret(json, forKey: key)
+        }
     }
 
     private func cleanupSession(_ session: AccountSession) {
@@ -539,11 +672,27 @@ extension WebViewPoolManager: WKNavigationDelegate {
                 webView.evaluateJavaScript(TaskProbeHelper.buildStartScript(), completionHandler: nil)
             }
         }
+        if let session = registry.peek(acctId) {
+            session.consecutiveTerminationReloads = 0
+        }
         probeLoginCookieIfNeeded(for: acctId)
+        persistCookiesIfNeeded(for: acctId, force: false)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        // Recover gracefully from iOS Jetsam WebContent termination
+        // Recover gracefully from iOS Jetsam WebContent termination with a retry circuit breaker
+        // to prevent infinite reload loops.
+        if let acctId = accountId(for: webView), let session = registry.peek(acctId) {
+            let now = Date()
+            if now.timeIntervalSince(session.lastTerminationAt) > 20.0 {
+                session.consecutiveTerminationReloads = 0
+            }
+            session.lastTerminationAt = now
+            session.consecutiveTerminationReloads += 1
+            guard session.consecutiveTerminationReloads <= 3 else {
+                return
+            }
+        }
         webView.reload()
     }
 }
