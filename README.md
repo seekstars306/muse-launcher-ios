@@ -90,3 +90,15 @@ Each `muse.ai` account runs in its own persistent `WKWebsiteDataStore(forIdentif
 ### License
 
 [MIT](LICENSE)
+
+---
+
+## 🙏 致谢与相关链接 / Acknowledgements & Links
+
+特别感谢 **[LINUX DO](https://linux.do/)** 社区以及各位佬友在需求讨论、真机测试与问题反馈中给予的支持与建议！
+
+- [LINUX DO](https://linux.do/) — 交流、反馈与灵感的发源社区 / Community & feedback
+- [Muse Launcher for Android](https://github.com/seekstars306/muse-launcher) — Android 版
+- [Muse Launcher for Windows](https://github.com/seekstars306/muse-launcher-windows) — Windows 桌面版
+- [Muse Launcher Plugins Registry](https://github.com/seekstars306/muse-launcher-plugins) — 官方扩展插件商店索引
+- [Muse Launcher Plugin Template](https://github.com/seekstars306/muse-plugin-template) — 官方插件开发模板
