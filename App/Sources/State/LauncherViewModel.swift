@@ -21,6 +21,15 @@ final class LauncherViewModel: ObservableObject {
     let pluginManager: PluginManager
     let sharedSpaceStore: SharedSpaceStore
     let workflowEngine = WorkflowEngine()
+    let textChannelRouter = MuseTextChannelRouter()
+
+    private struct TextChannelCallback {
+        let onChunk: (String) -> Void
+        let completion: (Result<String, Error>) -> Void
+    }
+    private var textChannelCallbacks: [String: TextChannelCallback] = [:]
+    private var pendingFuelNavAccountIds: Set<Int64> = []
+    private var fuelNavWatchdogs: [Int64: Task<Void, Never>] = [:]
 
     @Published var accounts: [Account] = []
     @Published var activeAccountId: Int64 = 0
@@ -97,6 +106,9 @@ final class LauncherViewModel: ObservableObject {
         self.taskBoardEnabled = defaults.bool(forKey: Self.keyTaskBoardEnabled)
 
         self.webPool.delegate = self
+        self.webPool.protectedAccountIdsProvider = { [weak self] in
+            self?.textChannelRouter.protectedAccountIds ?? []
+        }
         self.webPool.setDarkMode(isDarkMode)
         self.webPool.setAutoApproveLevel(autoApproveLevel)
         self.webPool.setTaskBoardEnabled(taskBoardEnabled)
@@ -300,32 +312,245 @@ final class LauncherViewModel: ObservableObject {
 
     func launchPlugin(_ plugin: PluginManager.InstalledPlugin) {
         let acct = activeAccount
+        let ownerTag = "plugin:\(plugin.manifest.id)"
+        let accountsJson = MuseFuelHelper.buildTextChannelAccountsJson(
+            accounts: accounts,
+            currentId: activeAccountId,
+            defaultFuelId: acct?.id ?? -1
+        )
         let controller = PluginSandboxController(
             plugin: plugin,
             manager: pluginManager,
             accountName: acct?.name ?? "Demo",
             accountLoggedIn: acct?.logged ?? false,
-            onFuelTurn: { [weak self] prompt, _, onChunk, completion in
+            textChannelSupported: true,
+            textChannelAccountsJson: accountsJson,
+            onFuelTurn: { [weak self] reqId, prompt, newChat, stopMarker, onChunk, completion in
                 guard let self, let active = self.activeAccount, active.logged else {
-                    completion(.failure(NSError(domain: "MuseFuel", code: 1, userInfo: [NSLocalizedDescriptionKey: "No signed-in Muse account selected"])))
+                    completion(.failure(Self.fuelError("No signed-in Muse account selected", code: "NOT_LOGGED_IN")))
                     return
                 }
-                // Bridge prompt through active account's WebView
-                let safePrompt = (try? String(data: JSONSerialization.data(withJSONObject: prompt), encoding: .utf8)) ?? "\"\""
-                let js = "(function(){return \(safePrompt);})();"
-                self.webPool.webView(for: active).evaluateJavaScript(js) { res, err in
-                    if let err {
-                        completion(.failure(err))
-                    } else {
-                        let echo = (res as? String) ?? ""
-                        onChunk(echo)
-                        completion(.success(echo))
+                self.enqueueTextChannelRequest(
+                    requestId: reqId,
+                    accountId: active.id,
+                    prompt: prompt,
+                    newChat: newChat,
+                    stopMarker: stopMarker,
+                    ownerTag: ownerTag,
+                    onChunk: onChunk,
+                    completion: completion
+                )
+            },
+            onCancelTurn: { [weak self] in
+                guard let self else { return }
+                let bulk = self.textChannelRouter.cancelOwner(ownerTag)
+                self.finishCancelledRequests(bulk)
+            },
+            onPeekAccountChat: { [weak self] accountId in
+                guard let self else { return }
+                let targetId = accountId > 0 ? accountId : self.activeAccountId
+                guard self.accounts.contains(where: { $0.id == targetId }) else { return }
+                self.activePluginController?.teardown()
+                self.activePluginController = nil
+                self.selectAccount(id: targetId)
+            },
+            onWarmUpAccounts: { [weak self] accountIds, done in
+                guard let self else { done(false, 0); return }
+                let validIds = accountIds.filter { id in self.accounts.contains(where: { $0.id == id }) }
+                self.textChannelRouter.pinAccounts(ownerTag: ownerTag, accountIds: validIds)
+                for id in validIds {
+                    if let acc = self.accounts.first(where: { $0.id == id }) {
+                        _ = self.webPool.webViewForTextChannel(for: acc, initialURL: MuseTextChannelRouter.sideChatNewURL)
                     }
                 }
+                done(true, validIds.count)
+            },
+            onSendTextChannelTurn: { [weak self] reqId, accountId, prompt, newChat, stopMarker, onChunk, completion in
+                guard let self else { return }
+                self.enqueueTextChannelRequest(
+                    requestId: reqId,
+                    accountId: accountId,
+                    prompt: prompt,
+                    newChat: newChat,
+                    stopMarker: stopMarker,
+                    ownerTag: ownerTag,
+                    onChunk: onChunk,
+                    completion: completion
+                )
+            },
+            onCancelTextChannelRequest: { [weak self] reqId in
+                guard let self,
+                      let target = self.textChannelRouter.findRequest(reqId),
+                      target.ownerTag == ownerTag else { return }
+                let res = self.textChannelRouter.cancelRequest(reqId)
+                if res.wasActive, let c = res.cancelled {
+                    self.stopFuelOnAccount(c.accountId)
+                }
+                if let c = res.cancelled {
+                    self.textChannelCallbacks.removeValue(forKey: c.requestId)?.completion(.failure(Self.fuelError("Cancelled", code: "CANCELLED")))
+                }
+                if let next = res.nextToStart {
+                    self.startTextChannelRequest(next)
+                }
+            },
+            onCancelTextChannelAccount: { [weak self] accountId in
+                guard let self,
+                      let active = self.textChannelRouter.activeRequest(for: accountId),
+                      active.ownerTag == ownerTag else { return }
+                let res = self.textChannelRouter.cancelRequest(active.requestId)
+                if res.wasActive {
+                    self.stopFuelOnAccount(accountId)
+                }
+                if let c = res.cancelled {
+                    self.textChannelCallbacks.removeValue(forKey: c.requestId)?.completion(.failure(Self.fuelError("Cancelled", code: "CANCELLED")))
+                }
+                if let next = res.nextToStart {
+                    self.startTextChannelRequest(next)
+                }
+            },
+            onReleaseTextChannel: { [weak self] in
+                guard let self else { return }
+                let bulk = self.textChannelRouter.cancelOwner(ownerTag)
+                self.finishCancelledRequests(bulk)
             }
         )
         activePluginTitle = plugin.manifest.name
         activePluginController = controller
+    }
+
+    private static func fuelError(_ message: String, code: String) -> NSError {
+        NSError(domain: "MuseFuel", code: 1, userInfo: [NSLocalizedDescriptionKey: message, "code": code])
+    }
+
+    private func enqueueTextChannelRequest(
+        requestId: String,
+        accountId: Int64,
+        prompt: String,
+        newChat: Bool,
+        stopMarker: String,
+        ownerTag: String,
+        onChunk: @escaping (String) -> Void,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        guard accounts.contains(where: { $0.id == accountId }) else {
+            completion(.failure(Self.fuelError("Account not found", code: "ACCOUNT_NOT_FOUND")))
+            return
+        }
+        let req = MuseTextChannelRouter.Request(
+            requestId: requestId,
+            accountId: accountId,
+            prompt: prompt,
+            newChat: newChat,
+            sideChatOnly: true,
+            stopMarker: stopMarker,
+            ownerTag: ownerTag
+        )
+        let enq = textChannelRouter.enqueue(req)
+        guard enq.accepted else {
+            completion(.failure(Self.fuelError("Failed to enqueue text-channel request", code: "ENQUEUE_FAILED")))
+            return
+        }
+        textChannelCallbacks[req.requestId] = TextChannelCallback(onChunk: onChunk, completion: completion)
+        if enq.startNow {
+            startTextChannelRequest(req)
+        }
+    }
+
+    private func startTextChannelRequest(_ req: MuseTextChannelRouter.Request) {
+        guard let account = accounts.first(where: { $0.id == req.accountId }) else {
+            completeTextChannelError(accountId: req.accountId, requestId: req.requestId, message: "Account not found", code: "ACCOUNT_NOT_FOUND")
+            return
+        }
+        let wv = webPool.webViewForTextChannel(for: account, initialURL: MuseTextChannelRouter.sideChatNewURL)
+        let currentUrl = wv.url?.absoluteString ?? ""
+        let needsSideNav = req.sideChatOnly && !MuseTextChannelRouter.isSideChatUrl(currentUrl)
+        let isLoading = wv.isLoading || currentUrl.isEmpty
+
+        if isLoading {
+            beginFuelNavigationWait(accountId: req.accountId, requestId: req.requestId)
+            return
+        }
+        if needsSideNav {
+            beginFuelNavigationWait(accountId: req.accountId, requestId: req.requestId)
+            wv.load(URLRequest(url: MuseTextChannelRouter.sideChatNewURL))
+            return
+        }
+        if req.newChat {
+            let bridge = MuseFuelHelper.buildFuelBridgeScript()
+            let navJs = MuseFuelHelper.buildStartNewSideChatScript()
+            wv.evaluateJavaScript(bridge + "\n" + navJs) { [weak self] res, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.textChannelRouter.isActiveRequest(accountId: req.accountId, requestId: req.requestId) else { return }
+                    let action = (res as? String) ?? "missing"
+                    if action == "stay" {
+                        self.injectAndSendFuel(req, in: wv)
+                    } else {
+                        self.beginFuelNavigationWait(accountId: req.accountId, requestId: req.requestId)
+                    }
+                }
+            }
+            return
+        }
+        injectAndSendFuel(req, in: wv)
+    }
+
+    private func beginFuelNavigationWait(accountId: Int64, requestId: String) {
+        pendingFuelNavAccountIds.insert(accountId)
+        fuelNavWatchdogs[accountId]?.cancel()
+        fuelNavWatchdogs[accountId] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 18_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard self.pendingFuelNavAccountIds.remove(accountId) != nil,
+                  self.textChannelRouter.isActiveRequest(accountId: accountId, requestId: requestId) else { return }
+            self.completeTextChannelError(accountId: accountId, requestId: requestId, message: "Timed out loading Muse side chat", code: "NAV_TIMEOUT")
+        }
+    }
+
+    private func injectAndSendFuel(_ req: MuseTextChannelRouter.Request, in webView: WKWebView) {
+        fuelNavWatchdogs.removeValue(forKey: req.accountId)?.cancel()
+        pendingFuelNavAccountIds.remove(req.accountId)
+        let bridgeJs = MuseFuelHelper.buildFuelBridgeScript()
+        let sendJs = MuseFuelHelper.buildSendPromptScript(
+            requestId: req.requestId,
+            prompt: req.prompt,
+            stopMarker: req.stopMarker,
+            requireSideChat: req.sideChatOnly
+        )
+        webView.evaluateJavaScript(bridgeJs + "\n" + sendJs) { [weak self] _, err in
+            guard let err else { return }
+            Task { @MainActor [weak self] in
+                self?.completeTextChannelError(accountId: req.accountId, requestId: req.requestId, message: err.localizedDescription, code: "INJECT_FAILED")
+            }
+        }
+    }
+
+    private func stopFuelOnAccount(_ accountId: Int64) {
+        pendingFuelNavAccountIds.remove(accountId)
+        fuelNavWatchdogs.removeValue(forKey: accountId)?.cancel()
+        webPool.existingWebView(for: accountId)?.evaluateJavaScript(MuseFuelHelper.buildFuelStopScript(), completionHandler: nil)
+    }
+
+    private func finishCancelledRequests(_ bulk: MuseTextChannelRouter.BulkCancelResult) {
+        for accId in bulk.stoppedActiveAccounts {
+            stopFuelOnAccount(accId)
+        }
+        for req in bulk.cancelledRequests {
+            textChannelCallbacks.removeValue(forKey: req.requestId)?.completion(.failure(Self.fuelError("Cancelled", code: "CANCELLED")))
+        }
+        for next in bulk.nextToStart {
+            startTextChannelRequest(next)
+        }
+    }
+
+    private func completeTextChannelError(accountId: Int64, requestId: String, message: String, code: String) {
+        let done = textChannelRouter.complete(accountId: accountId, requestId: requestId)
+        guard done.finished != nil else { return }
+        pendingFuelNavAccountIds.remove(accountId)
+        fuelNavWatchdogs.removeValue(forKey: accountId)?.cancel()
+        textChannelCallbacks.removeValue(forKey: requestId)?.completion(.failure(Self.fuelError(message, code: code)))
+        if let next = done.nextToStart {
+            startTextChannelRequest(next)
+        }
     }
 
     func approvePendingBalancePool() {
@@ -538,5 +763,48 @@ extension LauncherViewModel: WebViewPoolDelegate {
             break
         }
         refreshExtendedStores()
+    }
+
+    func webPool(_ pool: WebViewPoolManager, didFinishNavigationFor accountId: Int64, url: String?) {
+        guard pendingFuelNavAccountIds.contains(accountId),
+              let req = textChannelRouter.activeRequest(for: accountId),
+              let wv = webPool.existingWebView(for: accountId) else { return }
+        if req.sideChatOnly && !MuseTextChannelRouter.isSideChatUrl(url) {
+            if MuseUrlHelper.isMusePage(url) {
+                wv.load(URLRequest(url: MuseTextChannelRouter.sideChatNewURL))
+            }
+            return
+        }
+        injectAndSendFuel(req, in: wv)
+    }
+
+    func webPool(_ pool: WebViewPoolManager, didReceiveFuelEvent rawJson: String, for accountId: Int64) {
+        guard let data = rawJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = obj["type"] as? String,
+              let requestId = obj["requestId"] as? String,
+              textChannelRouter.isActiveRequest(accountId: accountId, requestId: requestId) else {
+            return
+        }
+        switch type {
+        case "delta":
+            let text = (obj["text"] as? String) ?? ""
+            textChannelCallbacks[requestId]?.onChunk(text)
+        case "done":
+            let text = (obj["text"] as? String) ?? ""
+            let done = textChannelRouter.complete(accountId: accountId, requestId: requestId)
+            if done.finished != nil {
+                textChannelCallbacks.removeValue(forKey: requestId)?.completion(.success(text))
+                if let next = done.nextToStart {
+                    startTextChannelRequest(next)
+                }
+            }
+        case "error":
+            let message = (obj["message"] as? String) ?? "Muse request failed"
+            let code = (obj["code"] as? String) ?? "FUEL_ERROR"
+            completeTextChannelError(accountId: accountId, requestId: requestId, message: message, code: code)
+        default:
+            break
+        }
     }
 }

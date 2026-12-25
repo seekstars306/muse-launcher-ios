@@ -23,6 +23,8 @@ protocol WebViewPoolDelegate: AnyObject {
     func webPool(_ pool: WebViewPoolManager, didUpdateDownload state: ActiveDownloadState?)
     func webPool(_ pool: WebViewPoolManager, didReceiveTaskEvent rawJson: String, for accountId: Int64)
     func webPool(_ pool: WebViewPoolManager, didReceivePoolSignal detail: String, url: String, for accountId: Int64)
+    func webPool(_ pool: WebViewPoolManager, didReceiveFuelEvent rawJson: String, for accountId: Int64)
+    func webPool(_ pool: WebViewPoolManager, didFinishNavigationFor accountId: Int64, url: String?)
 }
 
 /// Manages isolated per-account `WKWebView` instances using iOS 17+ `WKWebsiteDataStore(forIdentifier:)`
@@ -58,6 +60,7 @@ final class WebViewPoolManager: NSObject {
     }
 
     weak var delegate: WebViewPoolDelegate?
+    var protectedAccountIdsProvider: (() -> Set<Int64>)?
 
     private let registry: LruAccountRegistry<AccountSession>
     private let secretStore: SecretStoring?
@@ -171,6 +174,21 @@ final class WebViewPoolManager: NSObject {
         return createAndRegisterSession(for: account, initialURL: MuseUrlHelper.startURL).webView
     }
 
+    /// Ensures a live isolated `WKWebView` exists for text-channel execution without disturbing UI selection.
+    func webViewForTextChannel(for account: Account, initialURL: URL = MuseTextChannelRouter.sideChatNewURL) -> WKWebView {
+        if let existing = registry.get(account.id) {
+            if existing.proxySignature == account.proxy {
+                return existing.webView
+            }
+            destroySession(accountId: account.id)
+        }
+        return createAndRegisterSession(for: account, initialURL: initialURL).webView
+    }
+
+    func existingWebView(for accountId: Int64) -> WKWebView? {
+        registry.peek(accountId)?.webView
+    }
+
     func navigateBackToMuse(for accountId: Int64) {
         guard let session = registry.peek(accountId) else { return }
         let backList = session.webView.backForwardList.backList
@@ -223,7 +241,8 @@ final class WebViewPoolManager: NSObject {
     }
 
     func handleMemoryWarning(keeping activeAccountId: Int64?) {
-        let evicted = registry.evictAll(except: activeAccountId)
+        let protected = protectedAccountIdsProvider?() ?? []
+        let evicted = registry.evictAll(except: activeAccountId, protectedIds: protected)
         for (_, session) in evicted {
             cleanupSession(session)
         }
@@ -235,7 +254,8 @@ final class WebViewPoolManager: NSObject {
             let delayNs = UInt64(ResourcePolicy.backgroundEvictDelaySeconds * 1_000_000_000)
             try? await Task.sleep(nanoseconds: delayNs)
             guard !Task.isCancelled, let self else { return }
-            let evicted = self.registry.evictAll(except: activeAccountId)
+            let protected = self.protectedAccountIdsProvider?() ?? []
+            let evicted = self.registry.evictAll(except: activeAccountId, protectedIds: protected)
             for (_, session) in evicted {
                 self.cleanupSession(session)
             }
@@ -288,6 +308,7 @@ final class WebViewPoolManager: NSObject {
         ucc.add(weakBridge, name: Self.downloadBridgeName)
         ucc.add(weakBridge, name: TaskProbeHelper.messageHandlerName)
         ucc.add(weakBridge, name: MergedPoolBridgeHelper.messageHandlerName)
+        ucc.add(weakBridge, name: MuseFuelHelper.messageHandlerName)
         config.userContentController = ucc
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -331,7 +352,8 @@ final class WebViewPoolManager: NSObject {
             }
         }
 
-        let evicted = registry.touchAndEvict(account.id, value: session)
+        let protected = protectedAccountIdsProvider?() ?? []
+        let evicted = registry.touchAndEvict(account.id, value: session, protectedIds: protected)
         for (_, oldSession) in evicted {
             cleanupSession(oldSession)
         }
@@ -449,6 +471,7 @@ final class WebViewPoolManager: NSObject {
         session.webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.downloadBridgeName)
         session.webView.configuration.userContentController.removeScriptMessageHandler(forName: TaskProbeHelper.messageHandlerName)
         session.webView.configuration.userContentController.removeScriptMessageHandler(forName: MergedPoolBridgeHelper.messageHandlerName)
+        session.webView.configuration.userContentController.removeScriptMessageHandler(forName: MuseFuelHelper.messageHandlerName)
         session.webView.removeFromSuperview()
         accountIdByWebView.removeObject(forKey: session.webView)
     }
@@ -677,6 +700,7 @@ extension WebViewPoolManager: WKNavigationDelegate {
         }
         probeLoginCookieIfNeeded(for: acctId)
         persistCookiesIfNeeded(for: acctId, force: false)
+        delegate?.webPool(self, didFinishNavigationFor: acctId, url: webView.url?.absoluteString)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -805,6 +829,13 @@ extension WebViewPoolManager: WKDownloadDelegate {
 extension WebViewPoolManager: WKScriptMessageHandler {
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == MuseFuelHelper.messageHandlerName,
+           let raw = message.body as? String,
+           let wv = message.webView,
+           let acctId = accountId(for: wv) {
+            delegate?.webPool(self, didReceiveFuelEvent: raw, for: acctId)
+            return
+        }
         if message.name == TaskProbeHelper.messageHandlerName,
            let raw = message.body as? String,
            let wv = message.webView,

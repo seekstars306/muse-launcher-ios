@@ -4,7 +4,7 @@ import CryptoKit
 /// Cross-platform plugin manifest (`manifest.json`), identical to Android & `muse-launcher-plugins`.
 public struct PluginManifest: Codable, Equatable, Sendable {
     public static let supportedBridgeVersion = 1
-    public static let knownPermissions: Set<String> = ["muse.fuel", "storage", "tts", "stt"]
+    public static let knownPermissions: Set<String> = ["muse.fuel", "muse.fuel.multi", "storage", "tts", "stt"]
 
     public let id: String
     public let name: String
@@ -397,16 +397,20 @@ public final class PluginManager {
         accountName: String,
         accountLoggedIn: Bool,
         sttAvailable: Bool,
-        ttsAvailable: Bool
+        ttsAvailable: Bool,
+        textChannelSupported: Bool = false,
+        textChannelAccountsJson: String = "[]"
     ) -> String {
         let storageJson = (try? String(data: JSONSerialization.data(withJSONObject: initialStorage), encoding: .utf8)) ?? "{}"
         let ctxDict: [String: Any] = [
             "fuelMode": fuelMode,
             "accountName": accountName,
-            "accountLoggedIn": accountLoggedIn
+            "accountLoggedIn": accountLoggedIn,
+            "platform": "mobile"
         ]
         let ctxJson = (try? String(data: JSONSerialization.data(withJSONObject: ctxDict), encoding: .utf8)) ?? "{}"
         let allowFuel = manifest.hasPermission("muse.fuel")
+        let allowMulti = manifest.hasPermission("muse.fuel.multi") && textChannelSupported
         let allowStorage = manifest.hasPermission("storage")
         let allowStt = manifest.hasPermission("stt")
         let allowTts = manifest.hasPermission("tts")
@@ -416,8 +420,10 @@ public final class PluginManager {
           'use strict';
           var _storage = \(storageJson);
           var _ctx = \(ctxJson);
+          var _tcAccounts = \(textChannelAccountsJson);
           var _listeners = {};
           var _pendingTurns = {};
+          var _pendingWarm = {};
           var _sttCallbacks = null;
           var _reqSeq = 1;
 
@@ -432,14 +438,25 @@ public final class PluginManager {
             if (ev.type === 'contextChanged' && ev.context) {
               _ctx = ev.context;
               (_listeners['contextChanged'] || []).forEach(function(fn){ try{ fn(_ctx); }catch(e){} });
+            } else if (ev.type === 'textChannelAccountsChanged' && Array.isArray(ev.accounts)) {
+              _tcAccounts = ev.accounts;
+            } else if (ev.type === 'tcWarmUpDone' && _pendingWarm[ev.reqId]) {
+              var w = _pendingWarm[ev.reqId];
+              delete _pendingWarm[ev.reqId];
+              w.resolve({ ok: !!ev.ok, count: Number(ev.count) || 0 });
             } else if (ev.type === 'fuelChunk' && _pendingTurns[ev.reqId]) {
               var h = _pendingTurns[ev.reqId];
               if (h.onChunk) try { h.onChunk(ev.text || ''); } catch (e) {}
             } else if (ev.type === 'fuelDone' && _pendingTurns[ev.reqId]) {
               var h2 = _pendingTurns[ev.reqId];
               delete _pendingTurns[ev.reqId];
-              if (ev.error) h2.reject(new Error(ev.error));
-              else h2.resolve({ text: ev.text || '' });
+              if (ev.error) {
+                var err = new Error(ev.error);
+                if (ev.code) err.code = ev.code;
+                h2.reject(err);
+              } else {
+                h2.resolve({ text: ev.text || '' });
+              }
             } else if (ev.type === 'sttPartial' && _sttCallbacks && _sttCallbacks.onPartial) {
               try { _sttCallbacks.onPartial(ev.text || ''); } catch (e) {}
             } else if (ev.type === 'sttResult' && _sttCallbacks && _sttCallbacks.onResult) {
@@ -456,7 +473,12 @@ public final class PluginManager {
               if (!eventName || typeof fn !== 'function') return;
               if (!_listeners[eventName]) _listeners[eventName] = [];
               _listeners[eventName].push(fn);
-            }
+            },
+            off: function(eventName, fn) {
+              var list = _listeners[eventName]; if (!list) return;
+              _listeners[eventName] = list.filter(function(x){ return x !== fn; });
+            },
+            peekMuseChat: function() { post('fuel.peek', {}); }
           };
 
           if (\(allowStorage ? "true" : "false")) {
@@ -469,18 +491,87 @@ public final class PluginManager {
             };
           }
 
+          if (\(allowMulti ? "true" : "false")) {
+            host.textChannel = {
+              isSupported: function() { return true; },
+              listAccounts: function() { return Array.isArray(_tcAccounts) ? _tcAccounts.slice() : []; },
+              warmUp: function(accountIds) {
+                var list = Array.isArray(accountIds) ? accountIds.map(Number).filter(function(x){ return x > 0; }) : [];
+                var wId = 'warm_' + (_reqSeq++) + '_' + Date.now();
+                return new Promise(function(resolve) {
+                  _pendingWarm[wId] = { resolve: resolve };
+                  post('tc.warmUp', { reqId: wId, accountIds: list });
+                });
+              },
+              send: function(accountId, prompt, opts) {
+                opts = opts || {};
+                var accId = Number(accountId);
+                if (!(accId > 0)) return Promise.reject(new Error('Invalid accountId'));
+                var reqId = 'tc_' + accId + '_' + (_reqSeq++) + '_' + Date.now();
+                var prom = new Promise(function(resolve, reject) {
+                  _pendingTurns[reqId] = { resolve: resolve, reject: reject, onChunk: opts.onChunk || null, accountId: accId };
+                  post('tc.send', {
+                    reqId: reqId,
+                    accountId: accId,
+                    prompt: String(prompt || ''),
+                    newChat: !!opts.newChat,
+                    stopMarker: String(opts.stopMarker || '')
+                  });
+                });
+                prom.requestId = reqId;
+                return prom;
+              },
+              cancel: function(requestId) {
+                if (requestId) post('tc.cancel', { reqId: String(requestId) });
+                var p = requestId ? _pendingTurns[requestId] : null;
+                if (p) {
+                  delete _pendingTurns[requestId];
+                  var err = new Error('Cancelled'); err.code = 'CANCELLED'; p.reject(err);
+                }
+              },
+              cancelAccount: function(accountId) {
+                var accId = Number(accountId);
+                if (accId > 0) post('tc.cancelAccount', { accountId: accId });
+                Object.keys(_pendingTurns).forEach(function(k) {
+                  var p = _pendingTurns[k];
+                  if (p && p.accountId === accId) {
+                    delete _pendingTurns[k];
+                    var err = new Error('Cancelled'); err.code = 'CANCELLED'; p.reject(err);
+                  }
+                });
+              },
+              release: function() { post('tc.release', {}); },
+              peek: function(accountId) {
+                var accId = Number(accountId);
+                if (accId > 0) post('tc.peek', { accountId: accId });
+              }
+            };
+          }
+
           if (\(allowFuel ? "true" : "false")) {
             host.sendTurn = function(prompt, opts) {
               opts = opts || {};
-              var reqId = 'req_' + (_reqSeq++);
-              return new Promise(function(resolve, reject) {
-                _pendingTurns[reqId] = { resolve: resolve, reject: reject, onChunk: opts.onChunk };
+              if (opts.accountId && Number(opts.accountId) > 0 && host.textChannel && host.textChannel.isSupported()) {
+                return host.textChannel.send(Number(opts.accountId), prompt, opts);
+              }
+              var reqId = 'req_' + (_reqSeq++) + '_' + Date.now();
+              var prom = new Promise(function(resolve, reject) {
+                _pendingTurns[reqId] = { resolve: resolve, reject: reject, onChunk: opts.onChunk || null, accountId: -1 };
                 post('fuel.sendTurn', {
                   reqId: reqId,
                   prompt: String(prompt || ''),
                   newChat: !!opts.newChat,
-                  stopMarker: opts.stopMarker || ''
+                  stopMarker: String(opts.stopMarker || '')
                 });
+              });
+              prom.requestId = reqId;
+              return prom;
+            };
+            host.cancelTurn = function() {
+              post('fuel.cancel', {});
+              Object.keys(_pendingTurns).forEach(function(k) {
+                var p = _pendingTurns[k]; delete _pendingTurns[k];
+                var err = new Error('Cancelled'); err.code = 'CANCELLED'; p.reject(err);
               });
             };
           }
@@ -502,6 +593,7 @@ public final class PluginManager {
           }
 
           window.MusePluginHost = host;
+          try { window.dispatchEvent(new CustomEvent('muse-plugin-host-ready', { detail: _ctx })); } catch (e) {}
         })();
         """
     }

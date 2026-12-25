@@ -83,18 +83,42 @@ final class PluginSandboxController: NSObject, ObservableObject {
     private var speechRecognizer: SFSpeechRecognizer?
     private var audioEngine: AVAudioEngine?
     private var recognitionTask: SFSpeechRecognitionTask?
-    private let onFuelTurn: ((String, Bool, @escaping (String) -> Void, @escaping (Result<String, Error>) -> Void) -> Void)?
+    private let onFuelTurn: ((String, String, Bool, String, @escaping (String) -> Void, @escaping (Result<String, Error>) -> Void) -> Void)?
+    private let onCancelTurn: (() -> Void)?
+    private let onPeekAccountChat: ((Int64) -> Void)?
+    private let onWarmUpAccounts: (([Int64], @escaping (Bool, Int) -> Void) -> Void)?
+    private let onSendTextChannelTurn: ((String, Int64, String, Bool, String, @escaping (String) -> Void, @escaping (Result<String, Error>) -> Void) -> Void)?
+    private let onCancelTextChannelRequest: ((String) -> Void)?
+    private let onCancelTextChannelAccount: ((Int64) -> Void)?
+    private let onReleaseTextChannel: (() -> Void)?
+    private var isTornDown = false
 
     init(
         plugin: PluginManager.InstalledPlugin,
         manager: PluginManager,
         accountName: String,
         accountLoggedIn: Bool,
-        onFuelTurn: ((String, Bool, @escaping (String) -> Void, @escaping (Result<String, Error>) -> Void) -> Void)?
+        textChannelSupported: Bool = false,
+        textChannelAccountsJson: String = "[]",
+        onFuelTurn: ((String, String, Bool, String, @escaping (String) -> Void, @escaping (Result<String, Error>) -> Void) -> Void)?,
+        onCancelTurn: (() -> Void)? = nil,
+        onPeekAccountChat: ((Int64) -> Void)? = nil,
+        onWarmUpAccounts: (([Int64], @escaping (Bool, Int) -> Void) -> Void)? = nil,
+        onSendTextChannelTurn: ((String, Int64, String, Bool, String, @escaping (String) -> Void, @escaping (Result<String, Error>) -> Void) -> Void)? = nil,
+        onCancelTextChannelRequest: ((String) -> Void)? = nil,
+        onCancelTextChannelAccount: ((Int64) -> Void)? = nil,
+        onReleaseTextChannel: (() -> Void)? = nil
     ) {
         self.plugin = plugin
         self.storage = manager.openStorage(for: plugin.manifest.id)
         self.onFuelTurn = onFuelTurn
+        self.onCancelTurn = onCancelTurn
+        self.onPeekAccountChat = onPeekAccountChat
+        self.onWarmUpAccounts = onWarmUpAccounts
+        self.onSendTextChannelTurn = onSendTextChannelTurn
+        self.onCancelTextChannelRequest = onCancelTextChannelRequest
+        self.onCancelTextChannelAccount = onCancelTextChannelAccount
+        self.onReleaseTextChannel = onReleaseTextChannel
 
         let config = WKWebViewConfiguration()
         // Ephemeral data store ensures complete isolation from muse.ai cookies/accounts
@@ -114,7 +138,9 @@ final class PluginSandboxController: NSObject, ObservableObject {
             accountName: accountName,
             accountLoggedIn: accountLoggedIn,
             sttAvailable: sttAvail,
-            ttsAvailable: true
+            ttsAvailable: true,
+            textChannelSupported: textChannelSupported,
+            textChannelAccountsJson: textChannelAccountsJson
         )
         let ucc = WKUserContentController()
         ucc.addUserScript(WKUserScript(source: shim, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -134,8 +160,11 @@ final class PluginSandboxController: NSObject, ObservableObject {
     }
 
     func teardown() {
+        guard !isTornDown else { return }
+        isTornDown = true
         stopSTT()
         tts.stopSpeaking(at: .immediate)
+        onReleaseTextChannel?()
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "musePlugin")
     }
@@ -253,16 +282,20 @@ extension PluginSandboxController: WKScriptMessageHandler {
         case "stt.stop":
             stopSTT()
         case "fuel.sendTurn":
+            guard plugin.manifest.hasPermission("muse.fuel") else { return }
             let reqId = (payload["reqId"] as? String) ?? ""
             let prompt = (payload["prompt"] as? String) ?? ""
             let newChat = (payload["newChat"] as? Bool) ?? false
+            let stopMarker = (payload["stopMarker"] as? String) ?? ""
             guard let onFuelTurn else {
                 dispatchToPlugin(["type": "fuelDone", "reqId": reqId, "error": "No fuel account available"])
                 return
             }
             onFuelTurn(
+                reqId,
                 prompt,
                 newChat,
+                stopMarker,
                 { [weak self] chunk in
                     self?.dispatchToPlugin(["type": "fuelChunk", "reqId": reqId, "text": chunk])
                 },
@@ -271,10 +304,78 @@ extension PluginSandboxController: WKScriptMessageHandler {
                     case .success(let fullText):
                         self?.dispatchToPlugin(["type": "fuelDone", "reqId": reqId, "text": fullText])
                     case .failure(let err):
-                        self?.dispatchToPlugin(["type": "fuelDone", "reqId": reqId, "error": err.localizedDescription])
+                        let ns = err as NSError
+                        var ev: [String: Any] = ["type": "fuelDone", "reqId": reqId, "error": ns.localizedDescription]
+                        if let code = ns.userInfo["code"] as? String { ev["code"] = code }
+                        self?.dispatchToPlugin(ev)
                     }
                 }
             )
+        case "fuel.cancel":
+            onCancelTurn?()
+        case "fuel.peek":
+            onPeekAccountChat?(-1)
+        case "tc.warmUp":
+            guard plugin.manifest.hasPermission("muse.fuel.multi") else { return }
+            let reqId = (payload["reqId"] as? String) ?? ""
+            let ids = (payload["accountIds"] as? [NSNumber])?.map { $0.int64Value } ?? []
+            guard let onWarmUpAccounts else {
+                dispatchToPlugin(["type": "tcWarmUpDone", "reqId": reqId, "ok": false, "count": 0])
+                return
+            }
+            onWarmUpAccounts(ids) { [weak self] ok, count in
+                self?.dispatchToPlugin(["type": "tcWarmUpDone", "reqId": reqId, "ok": ok, "count": count])
+            }
+        case "tc.send":
+            guard plugin.manifest.hasPermission("muse.fuel.multi") else { return }
+            let reqId = (payload["reqId"] as? String) ?? ""
+            let accId = (payload["accountId"] as? NSNumber)?.int64Value ?? 0
+            let prompt = (payload["prompt"] as? String) ?? ""
+            let newChat = (payload["newChat"] as? Bool) ?? false
+            let stopMarker = (payload["stopMarker"] as? String) ?? ""
+            guard let onSendTextChannelTurn, accId > 0 else {
+                dispatchToPlugin(["type": "fuelDone", "reqId": reqId, "error": "Multi-account text channel unavailable"])
+                return
+            }
+            onSendTextChannelTurn(
+                reqId,
+                accId,
+                prompt,
+                newChat,
+                stopMarker,
+                { [weak self] chunk in
+                    self?.dispatchToPlugin(["type": "fuelChunk", "reqId": reqId, "text": chunk])
+                },
+                { [weak self] result in
+                    switch result {
+                    case .success(let fullText):
+                        self?.dispatchToPlugin(["type": "fuelDone", "reqId": reqId, "text": fullText])
+                    case .failure(let err):
+                        let ns = err as NSError
+                        var ev: [String: Any] = ["type": "fuelDone", "reqId": reqId, "error": ns.localizedDescription]
+                        if let code = ns.userInfo["code"] as? String { ev["code"] = code }
+                        self?.dispatchToPlugin(ev)
+                    }
+                }
+            )
+        case "tc.cancel":
+            guard plugin.manifest.hasPermission("muse.fuel.multi") else { return }
+            if let reqId = payload["reqId"] as? String, !reqId.isEmpty {
+                onCancelTextChannelRequest?(reqId)
+            }
+        case "tc.cancelAccount":
+            guard plugin.manifest.hasPermission("muse.fuel.multi") else { return }
+            if let accId = (payload["accountId"] as? NSNumber)?.int64Value, accId > 0 {
+                onCancelTextChannelAccount?(accId)
+            }
+        case "tc.release":
+            guard plugin.manifest.hasPermission("muse.fuel.multi") else { return }
+            onReleaseTextChannel?()
+        case "tc.peek":
+            guard plugin.manifest.hasPermission("muse.fuel.multi") else { return }
+            if let accId = (payload["accountId"] as? NSNumber)?.int64Value, accId > 0 {
+                onPeekAccountChat?(accId)
+            }
         default:
             break
         }
