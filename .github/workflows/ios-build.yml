@@ -12,21 +12,15 @@ permissions:
   contents: write
 
 jobs:
-  test-core:
-    name: MuseCore Unit Tests
-    runs-on: macos-15
+  build-ipa:
+    name: Test Core, Build iOS App & Unsigned IPA
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+
       - name: Run Swift Package tests
         working-directory: Packages/MuseCore
         run: swift test --enable-code-coverage
-
-  build-ipa:
-    name: Build iOS App & Unsigned IPA
-    runs-on: macos-15
-    needs: test-core
-    steps:
-      - uses: actions/checkout@v4
 
       - name: Select Xcode
         run: |
